@@ -1,0 +1,148 @@
+# author: Marijn Venderbosch
+# April 2025
+
+""""script that calculates the detection threshold from a histogram of the counts in the ROIs
+
+saves to the files 
+- detection_threshold.npy
+- roi_counts_matrix.npy
+
+that are used by other analysis scripts
+"""
+
+# %%
+
+import numpy as np
+import os
+import matplotlib.pyplot as plt
+from scipy.optimize import curve_fit
+from scipy.constants import pi
+import scipy 
+
+# append modules dir
+import sys
+import os
+script_dir = os.path.dirname(os.path.abspath(__file__))
+lib_dir = os.path.abspath(os.path.join(script_dir, '../../lib'))
+if lib_dir not in sys.path:
+    sys.path.append(lib_dir)
+from setup_paths import add_local_paths
+add_local_paths(__file__, ['../../modules', '../../utils'])
+
+# user defined libraries
+from fitting_functions_class import FittingFunctions
+from single_atoms_class import ROIs, BinaryThresholding
+from camera_image_class import EMCCD
+from plot_utils import Plotting
+
+os.system('cls' if os.name == 'nt' else 'clear')
+
+# variables
+images_path = 'raw_data/fig9/histogram'
+file_name_suffix = 'image'  # import files ending with image.tiff
+nr_bins_hist_roi = 15
+nr_bins_hist_avg = 30
+roi_radius = 2
+log_thresh = 10
+plot_only_initial = True # of each set of 2 images (inital, survival) throw away survival
+
+# %% 
+
+# Calculate counts in each ROI using weighted pixel boxes and save to npy array for other functions to use
+ROIsObject = ROIs(roi_radius, log_thresh)
+roi_counts_matrix = ROIsObject.calculate_roi_counts(images_path, file_name_suffix, use_weighted_count=True)
+print("raw data: (nr ROIs, nr shots): ", np.shape(roi_counts_matrix))
+np.save(images_path + 'roi_counts_matrix.npy', roi_counts_matrix)
+
+# %% 
+
+# compute histograms for each ROI
+if plot_only_initial:
+    roi_counts_matrix = roi_counts_matrix[:, ::2]
+nr_rois = np.shape(roi_counts_matrix)[0]
+fig1, ax1 = plt.subplots(ncols=int(np.sqrt(nr_rois)), nrows=int(np.sqrt(nr_rois)),
+    sharex=True, sharey=True)
+axs = ax1.ravel()
+for roi_idx in range(nr_rois):
+    axs[roi_idx].hist(roi_counts_matrix[roi_idx, :], bins=nr_bins_hist_roi, edgecolor='black')
+fig1.supxlabel('EMCCD Counts')
+fig1.supylabel('Occurences')
+
+# change to 1D matrix for histogram computation averaged over all ROIs
+counts = roi_counts_matrix.ravel()
+
+# make histogram
+hist_vals, bin_edges = np.histogram(counts, bins=nr_bins_hist_avg)
+bin_centers = (bin_edges[:-1] + bin_edges[1:])/2 
+
+# fit double gaussian to histogram
+#print('mean, stddev in counts are ', np.round(np.mean(counts)), np.round(np.std(counts)))
+init_guess = [max(hist_vals), np.mean(counts)*0.9, np.std(counts)*0.5,
+    max(hist_vals)/4, np.mean(counts)*1.1, np.std(counts)]
+fit_limits = (0, [np.inf, np.inf, np.inf, np.inf, np.inf, np.inf])
+popt, _ = curve_fit(FittingFunctions.double_gaussian, bin_centers, hist_vals, p0=init_guess, bounds=fit_limits)
+
+# produce data with finer grid for ploting double gaussian function
+x_fit_counts = np.linspace(bin_centers[0], bin_centers[-1], 200)
+y_fit_counts = FittingFunctions.double_gaussian(x_fit_counts, *popt)
+
+# calculate detection threshold
+detection_treshold_counts = ROIs.calculate_histogram_detection_threshold(popt, 0.45)
+print('detection threshold: ', detection_treshold_counts)
+np.save(images_path + 'detection_threshold.npy', detection_treshold_counts)
+
+# calculate area 1 peak
+filling_fraction = np.sum(counts > detection_treshold_counts)/len(counts)
+print(f"Filling fraction: {filling_fraction:.3f}")
+
+# %% calculate imaging fidelity
+
+BinaryThresholding = BinaryThresholding(popt)
+fidelity = BinaryThresholding.calculate_imaging_fidelity(filling_fraction, detection_treshold_counts)
+print(f"Imaging fidelity: {fidelity:.5f}")
+
+#%% plotting
+
+# plot avg histogram using EMCCD counts as x axis
+fig2, ax2 = plt.subplots()
+ax2.set_xlabel('EMCCD Counts')
+ax2.set_ylabel('Occurences')
+ax2.hist(counts, bins=nr_bins_hist_avg, edgecolor='black')
+
+plt.grid(True)
+ax2.plot(x_fit_counts, y_fit_counts, 'r-', label='Double Gaussian fit')
+ax2.axvline(detection_treshold_counts, color='grey', linestyle='--', label='Detection threshold')
+ax2.legend()
+
+# same histogram but rescaled in terms of photon number 
+# convert photon number from Ixon conversion formula using background count nr
+backgr_counts = popt[1]
+iXon888 = EMCCD()
+photons_matrix = iXon888.counts_to_photons(counts, backgr_counts)
+detection_threshold_photons = iXon888.counts_to_photons(detection_treshold_counts, backgr_counts)
+x_fit_photons = iXon888.counts_to_photons(x_fit_counts, backgr_counts)
+
+# we need to apply a scaling factor to correct for the weighted pixel count
+# this will disturb the absolute photon number. 
+# Rescale by computing the non-weighted pixel count
+roi_counts_matrix_non_weighted = ROIsObject.calculate_roi_counts(images_path, file_name_suffix, use_weighted_count=False)
+photons_matrix_non_weighted = iXon888.counts_to_photons(roi_counts_matrix_non_weighted.ravel(), backgr_counts)
+rescale_factor = photons_matrix_non_weighted.mean()/photons_matrix.mean()
+
+fig_width = 3.375*.5-0.02  # inches, matches one column
+fig_height = fig_width*0.61
+fig3, ax3 = plt.subplots(figsize = (fig_width, fig_height))
+ax3.set_xlabel('Number of photons')
+ax3.set_ylabel('Probability')
+ax3.grid()
+ax3.hist(photons_matrix*rescale_factor, bins=nr_bins_hist_avg, edgecolor='black', density=True, label='Counts') 
+ax3.axvline(detection_threshold_photons*rescale_factor, color='grey', linestyle='--', label='Detection threshold')
+
+print(detection_threshold_photons*rescale_factor)
+# %%
+
+Plotting = Plotting('output')
+Plotting.savefig('roi_histogram.pdf')
+
+plt.show()
+# %%
